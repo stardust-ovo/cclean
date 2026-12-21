@@ -1,0 +1,4 @@
+#include <windows.h>
+
+1 ICON "..\\assets\\clean-disk.ico"
+1 24 "cclean_gui.manifest"

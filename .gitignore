@@ -1,0 +1,15 @@
+# Build outputs and local runtime files
+/bin/
+/build/
+/release/
+/test/*.exe
+*.exe
+*.res
+*.o
+*.log
+
+# Internal notes and editor state
+/PLAN.md
+/.vscode/
+/.scratch/
+*.lnk
