@@ -8,24 +8,29 @@ Windows x64 · C（Win32 API）· [MIT](LICENSE)
 
 ## 下载与上手
 
-从 Releases 下载 `cclean-v2.2.1-win64.zip`，核对 `SHA256SUMS.txt` 后解压。
+3.0.0 请按下方步骤从源码构建。旧版可从 Releases 下载 `cclean-v2.2.1-win64.zip`，核对 `SHA256SUMS.txt` 后解压。
 
-### 桌面版
+### 桌面版（本地构建）
 
 1. 双击 `cclean-app.exe`，程序启动后自动扫描并列出可清理项。
 2. 每行显示项目、可清理体积、文件数和备注；系统级项目需要管理员权限。
 3. 需要清理深档时勾选「包含深档」重新扫描；深档项目会标出。
-4. 点击「清理以上项目」→ 核对弹窗里的项数、体积 → 确认后执行。
+4. 勾选所需项目，点击「清理勾选项」→ 核对弹窗里的项数、体积 → 确认后执行。
 5. 如需清理需要管理员权限的项目，点「以管理员身份运行」并通过 UAC。
 
-桌面版按当前列表**整体清理**，不提供逐项勾选；只有「是否包含深档」一个范围开关。日志追加在 exe 同目录的 `cclean.log`。
+每次扫描默认全不选。可全选、反选，双击项目查看文件，切换深档或提权后重新选择。确认后只处理当前清单。取消只能阻止余项，已删除文件无法恢复。清理摘要追加到同目录的 cclean.log。
+
+用户和 Windows 临时目录默认保护最近 3 天，可选 7 天或不限。原规则有更严格期限时从严处理。仅处理 C 盘，跳过重解析点、身份或时间变化和多硬链接文件，保留空目录。重叠文件归第一条命中规则。界面显示文件逻辑大小，实际空间变化以磁盘为准。
+
+桌面窗口最多复用 30 秒未变的用户 Temp 结果，监视包含子目录和权限。拒绝访问的子目录仍计入未读。其余目录重扫。清单只放内存，文件记录超过 96 MiB 或单规则达到上限后继续添加会中止。通常最多两路扫描，可用内存低于 1536 MiB 或提交比例达到 90% 时降载，压力下起扫用单路。扫描中约每 250 毫秒在目录、通配展开或读取批次边界检查压力，系统调用耗时可能延迟切换。升压时辅助线程等待，主路结束后由辅助线程单独扫完余项。可用内存至少 3072 MiB 且提交不超过 80% 时，若两路仍有工作则在本轮恢复并行。
 
 程序没有代码签名。Windows SmartScreen 可能显示「未知发布者」；请核对哈希或从源码自行构建，不要为了运行它关闭系统安全设置。
 
 ### 命令行版
 
 ```powershell
-.\bin\cclean.exe /preview          # 只读：列出清单和合计，不删除任何文件
+.\bin\cclean.exe /preview          # 只读列出清单和合计
+.\bin\cclean.exe /preview /days:7  # 临时保护可取 0、3、7，0 为不限
 .\bin\cclean.exe                   # 先预览，再交互确认
 .\bin\cclean.exe /preview /deep    # 连同深档项目一起查看（仍不删除）
 .\bin\cclean.exe /yes              # 不询问直接清理默认档（危险，适合计划任务）
@@ -63,7 +68,7 @@ cclean 会永久删除文件，因此删除路径经过多层约束：
 7. **默认只读预览**：`/preview` 完全不动文件；`/yes` 才会跳过确认。
 8. **本地运行**：无网络请求、无遥测、无上传；只在本机读写缓存和同目录日志。
 
-没有软件能保证「绝对零误删」。请保留重要数据备份，首次使用先跑 `/preview`，深档按需开启；想了解细节直接读 `src/cclean.c`（约 1,400 行）。
+没有软件能保证「绝对零误删」。请保留重要数据备份，首次使用先跑 `/preview`，深档按需开启；想了解细节直接读 `src/cclean.c` 和 `src/manifest.h`。
 
 ### 已知限制
 
@@ -83,7 +88,12 @@ cd cclean
 powershell -File .\build.ps1
 ```
 
-`build.ps1` 依次编译 `bin\cclean.exe`、`bin\cclean-app.exe`、`test\test_deep.exe`，然后运行回归测试；测试通过输出 `PASS`、退出码 0。编译器只会来自 `PATH` 或 `CC`，脚本里没有写死某台电脑的路径。
+`build.ps1 -Candidate` 在 build/v3 生成两个入口并运行隔离测试。省略 -Candidate 会在测试成功后更新 bin。隔离测试要求用户目录在 C 盘。可另行运行以下调度测试，使用自建样本和模拟压力读数，退出码 5 表示当前内存余量不足，测试未启动。
+
+```powershell
+gcc -O2 -o build/v3/scan-pressure.exe test/scan_pressure.c -lpsapi
+.\build\v3\scan-pressure.exe
+```
 
 开发机实测（v2.2.1，gcc 16.2.0，Windows PowerShell 5.1）：构建退出码 0，回归 `PASS`；产物 `cclean.exe` 86,528 字节，`cclean-app.exe` 151,552 字节。回归覆盖 80 层深目录与长路径、通配匹配、规则形状、只读文件与占用文件删除，以及多用户名的拒绝清单边界。
 
@@ -91,6 +101,10 @@ powershell -File .\build.ps1
 
 ```text
 src/cclean.c              清理引擎、白名单规则、拒绝清单与命令行入口
+src/manifest.h            文件清单、身份核验和压力调度
+test/scan_pressure.c      隔离调度测试
+test/test_v3.c            清单与隐藏窗口回归测试
+test/bench.c              只读扫描基准测试
 src/cclean_gui.c          纯 Win32 桌面窗口，复用同一套引擎
 src/cclean_gui.rc         图标与 manifest 资源
 src/cclean_gui.manifest   comctl32 v6 清单

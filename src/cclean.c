@@ -1,5 +1,5 @@
 /*
- * cclean.exe —— C 盘可再生缓存清理器  v2.2.1 (2026-10-14 重写；2026-12-21 公共发布增强)
+ * cclean.exe —— C 盘可再生缓存清理器  v3.0.0 (2026-10-14 重写；2026-12-21 公共发布增强)
  *
  * 设计原则：
  *   1. 只按硬编码白名单清理「可再生缓存」，不扫描全盘、不用启发式猜目录。
@@ -390,12 +390,13 @@ static void wl_free(WList *l)
     l->v = NULL; l->n = 0; l->cap = 0;
 }
 
+static volatile LONG stopped, failed;
 static int wl_add(WList *l, const wchar_t *s)
 {
     if (l->n == l->cap) {
         int nc = l->cap ? l->cap * 2 : 8;
         wchar_t **nv = (wchar_t **)realloc(l->v, (size_t)nc * sizeof(wchar_t *));
-        if (!nv) return 0;
+        if (!nv) { InterlockedExchange(&failed,1); return 0; }
         l->v = nv;
         l->cap = nc;
     }
@@ -404,7 +405,7 @@ static int wl_add(WList *l, const wchar_t *s)
      * 精确分配会在那里越界写坏堆（v2 首次编译后就是这样崩的）。
      */
     l->v[l->n] = (wchar_t *)calloc(wcslen(s) + 4, sizeof(wchar_t));
-    if (!l->v[l->n]) return 0;
+    if (!l->v[l->n]) { InterlockedExchange(&failed,1); return 0; }
     wcscpy(l->v[l->n], s);
     l->n++;
     return 1;
@@ -447,6 +448,7 @@ static int pattern_is_safe(const wchar_t *pattern)
     return 1;
 }
 
+static int scan_checkpoint(void);
 static void expand_one(const wchar_t *pat, WList *out)
 {
     wchar_t full[PATH_CAP];
@@ -456,6 +458,9 @@ static void expand_one(const wchar_t *pat, WList *out)
     WList cur;
 
     if (!expand_env(pat, full, PATH_CAP)) return;
+#ifndef CCLEAN_LEGACY_TEST
+    if (_wcsnicmp(full,L"C:\\",3)) return;
+#endif
 
     if (((full[0] >= L'A' && full[0] <= L'Z') || (full[0] >= L'a' && full[0] <= L'z')) &&
         full[1] == L':' && (full[2] == L'\\' || full[2] == L'/')) {
@@ -497,21 +502,23 @@ static void expand_one(const wchar_t *pat, WList *out)
         has_wild = (wcschr(comp, L'*') != NULL) || (wcschr(comp, L'?') != NULL);
         wl_init(&next);
 
-        for (int k = 0; k < cur.n; k++) {
+        for (int k = 0; k < cur.n && scan_checkpoint(); k++) {
             wchar_t base[PATH_CAP];
             _snwprintf(base, PATH_CAP - 1, L"%ls%ls", cur.v[k], comp);
             base[PATH_CAP - 1] = L'\0';
 
+            if(wcslen(cur.v[k])+ci+2>=PATH_CAP)continue;
             if (!has_wild) {
-                wl_add(&next, base);
+                if(!is_reparse(base))wl_add(&next, base);
             } else {
                 WIN32_FIND_DATAW fd;
                 HANDLE h = FindFirstFileW(base, &fd);
                 if (h == INVALID_HANDLE_VALUE) continue;
                 do {
+                    if(!scan_checkpoint())break;
                     wchar_t p2[PATH_CAP];
                     if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) continue;
-                    if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) continue;
+                    if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) || (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) || wcslen(cur.v[k])+wcslen(fd.cFileName)+2>=PATH_CAP) continue;
                     _snwprintf(p2, PATH_CAP - 1, L"%ls%ls", cur.v[k], fd.cFileName);
                     p2[PATH_CAP - 1] = L'\0';
                     wl_add(&next, p2);
@@ -533,7 +540,7 @@ static void expand_one(const wchar_t *pat, WList *out)
         cur = next;
     }
 
-    for (int k = 0; k < cur.n; k++) {
+    for (int k = 0; k < cur.n && !stopped && !failed; k++) {
         size_t len = wcslen(cur.v[k]);
         if (len > 0 && cur.v[k][len - 1] == L'\\') cur.v[k][len - 1] = L'\0';
         if (is_dir(cur.v[k])) wl_add(out, cur.v[k]);   /* 只输出真实存在的目录 */
@@ -557,20 +564,25 @@ static void expand_pattern(const wchar_t *pattern, WList *out)
     }
 }
 
-/* 已被前面规则认领的目录，避免重复统计与重复清理 */
-static WList g_claimed;
-
-static int claim_dir(const wchar_t *canon)
+static int mask_match_any(const wchar_t *name, const wchar_t *masks)
 {
-    for (int i = 0; i < g_claimed.n; i++)
-        if (_wcsicmp(g_claimed.v[i], canon) == 0) return 0;
-    return wl_add(&g_claimed, canon);
+    const wchar_t *p = masks;
+    while (p && *p) {
+        const wchar_t *semi = wcschr(p, L';');
+        size_t n = semi ? (size_t)(semi - p) : wcslen(p);
+        wchar_t one[512];
+        if (n > 0 && n < 512) {
+            wcsncpy(one, p, n);
+            one[n] = L'\0';
+            if (wildmatch(name, one)) return 1;
+        }
+        if (!semi) break;
+        p = semi + 1;
+    }
+    return 0;
 }
 
-/* ============================================================
- * 统计与删除
- * ============================================================ */
-
+#ifdef CCLEAN_LEGACY_TEST
 typedef struct {
     unsigned long long bytes;
     unsigned long long files;
@@ -602,7 +614,7 @@ static void stat_tree_rec(wchar_t *buf, size_t dirlen, Stat *st)
         size_t nl;
         if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) continue;
         nl = wcslen(fd.cFileName);
-        if (dirlen + 1 + nl > PATH_CAP) continue;
+        if (dirlen + 1 + nl >= PATH_CAP) continue;
         buf[dirlen] = L'\\';
         wcscpy(buf + dirlen + 1, fd.cFileName);
         if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
@@ -662,7 +674,7 @@ static void delete_tree_rec(wchar_t *buf, size_t dirlen, DelStat *d)
         size_t nl;
         if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) continue;
         nl = wcslen(fd.cFileName);
-        if (dirlen + 1 + nl > PATH_CAP) { d->skipped++; continue; }
+        if (dirlen + 1 + nl >= PATH_CAP) { d->skipped++; continue; }
         buf[dirlen] = L'\\';
         wcscpy(buf + dirlen + 1, fd.cFileName);
         if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
@@ -722,24 +734,6 @@ static int file_older_than(const wchar_t *path, int days)
     return (n.QuadPart - u.QuadPart) > (unsigned long long)days * 24ULL * 3600ULL * 10000000ULL;
 }
 
-static int mask_match_any(const wchar_t *name, const wchar_t *masks)
-{
-    const wchar_t *p = masks;
-    while (p && *p) {
-        const wchar_t *semi = wcschr(p, L';');
-        size_t n = semi ? (size_t)(semi - p) : wcslen(p);
-        wchar_t one[512];
-        if (n > 0 && n < 512) {
-            wcsncpy(one, p, n);
-            one[n] = L'\0';
-            if (wildmatch(name, one)) return 1;
-        }
-        if (!semi) break;
-        p = semi + 1;
-    }
-    return 0;
-}
-
 /* 只处理 dir 的直接子文件（不递归），按掩码与最小天数过滤 */
 static void files_in_dir(wchar_t *buf, size_t dirlen, const wchar_t *masks,
                          int min_age, int do_delete, Stat *st, DelStat *d)
@@ -762,7 +756,7 @@ static void files_in_dir(wchar_t *buf, size_t dirlen, const wchar_t *masks,
         if (!mask_match_any(fd.cFileName, masks)) continue;
 
         nl = wcslen(fd.cFileName);
-        if (dirlen + 1 + nl > PATH_CAP) { if (do_delete) d->skipped++; continue; }
+        if (dirlen + 1 + nl >= PATH_CAP) { if (do_delete) d->skipped++; continue; }
         buf[dirlen] = L'\\';
         wcscpy(buf + dirlen + 1, fd.cFileName);
 
@@ -811,6 +805,8 @@ static void delete_files_matching(const wchar_t *dir, const wchar_t *masks, int 
 /* ============================================================
  * 规则表
  * ============================================================ */
+
+#endif
 
 typedef enum { K_DIR, K_FILES } RuleKind;
 
@@ -1028,10 +1024,11 @@ static int is_elevated(void)
     return ok && e.TokenIsElevated;
 }
 
-static void relaunch_elevated(int deep)
+static void relaunch_elevated(int deep, int days, int preview)
 {
     wchar_t exe[PATH_CAP];
-    const wchar_t *args = deep ? L"/elevated /deep" : L"/elevated";
+    wchar_t args[128];
+    swprintf(args,128,L"/elevated /days:%d%ls%ls",days,deep?L" /deep":L"",preview?L" /preview":L"");
     INT_PTR rc;
 
     if (!GetModuleFileNameW(NULL, exe, PATH_CAP - 1)) {
@@ -1046,74 +1043,12 @@ static void relaunch_elevated(int deep)
     }
 }
 
-/* 安全过滤：返回 1 表示这个目录可以动 */
-static int dir_is_cleanable(const wchar_t *d, int *why)
-{
-    wchar_t canon[PATH_CAP];
-    if (!is_dir(d)) { *why = 0; return 0; }
-    if (is_reparse(d)) { *why = 1; return 0; }          /* 重解析点：不跟 */
-    if (is_denied(d)) { *why = 2; return 0; }           /* 拒绝清单 */
-    if (!canonical_dir(d, canon, PATH_CAP)) { *why = 3; return 0; }  /* 打不开：多半无权限 */
-    if (is_denied(canon)) { *why = 2; return 0; }       /* 规范化后仍在拒绝区 */
-    return 1;
+#include "manifest.h"
+
+static BOOL WINAPI cancel_cli(DWORD kind){
+    if(kind!=CTRL_C_EVENT && kind!=CTRL_BREAK_EVENT)return FALSE;
+    InterlockedExchange(&stopped,1);return TRUE;
 }
-
-static void rule_measure(Rule *r)
-{
-    WList dirs;
-    wl_init(&dirs);
-    expand_pattern(r->pattern, &dirs);
-
-    for (int i = 0; i < dirs.n; i++) {
-        wchar_t canon[PATH_CAP];
-        Stat st;
-        int why = 0;
-
-        if (!dir_is_cleanable(dirs.v[i], &why)) {
-            if (why == 1) r->unsafe++;
-            else if (why == 2) r->unsafe++;
-            else if (why == 3) r->blocked++;
-            continue;
-        }
-        if (!canonical_dir(dirs.v[i], canon, PATH_CAP)) { r->blocked++; continue; }
-        if (!claim_dir(canon)) continue;                /* 已被前面的规则认领 */
-
-        st.bytes = 0; st.files = 0;
-        if (r->kind == K_DIR) stat_tree(dirs.v[i], &st);
-        else stat_files_matching(dirs.v[i], r->masks, r->min_age, &st);
-
-        r->bytes += st.bytes;
-        r->files += st.files;
-        r->dirs_matched++;
-        if (st.files > 0) r->present = 1;
-    }
-    wl_free(&dirs);
-}
-
-static void rule_clean(Rule *r)
-{
-    WList dirs;
-    wl_init(&dirs);
-    expand_pattern(r->pattern, &dirs);
-
-    for (int i = 0; i < dirs.n; i++) {
-        DelStat ds;
-        int why = 0;
-
-        if (!dir_is_cleanable(dirs.v[i], &why)) continue;
-        ds.freed = 0; ds.deleted = 0; ds.skipped = 0;
-        if (r->kind == K_DIR) delete_tree(dirs.v[i], &ds);
-        else delete_files_matching(dirs.v[i], r->masks, r->min_age, &ds);
-        r->freed += ds.freed;
-        r->deleted += ds.deleted;
-        r->skipped += ds.skipped;
-    }
-    wl_free(&dirs);
-}
-
-/* ============================================================
- * 主流程
- * ============================================================ */
 
 static void print_help(void)
 {
@@ -1122,6 +1057,7 @@ static void print_help(void)
     wline(L"");
     wline(L"  cclean.exe              预览清单 -> 询问 -> 清理");
     wline(L"  cclean.exe /preview     只列清单，不动任何文件");
+    wline(L"  /days:3（默认） /days:7 /days:0  用户及 Windows 临时目录保护天数，0 不限");
     wline(L"  cclean.exe /yes         不询问，直接清理（计划任务用）");
     wline(L"  cclean.exe /deep        额外清理「删后需重新下载/重建」的项目");
     wline(L"  cclean.exe /elevate     以管理员身份重新运行");
@@ -1137,7 +1073,7 @@ int wmain(int argc, wchar_t **argv)
     int want_elevate = 0, elevated_marker = 0, no_elevate = 0;
     int elevated;
     Rule *sorted[256];
-    int sorted_n = 0, active_n = 0;
+    int sorted_n = 0;
     unsigned long long total_bytes = 0, total_files = 0;
     ULARGE_INTEGER free0, free1, total0;
     const wchar_t *mode;
@@ -1145,6 +1081,7 @@ int wmain(int argc, wchar_t **argv)
     for (int i = 1; i < argc; i++) {
         const wchar_t *a = argv[i];
         if (!_wcsicmp(a, L"/preview") || !_wcsicmp(a, L"-p") || !_wcsicmp(a, L"/list")) preview = 1;
+        else if (!_wcsicmp(a,L"/days:0")||!_wcsicmp(a,L"/days:3")||!_wcsicmp(a,L"/days:7")) temp_days=a[6]-L'0';
         else if (!_wcsicmp(a, L"/yes") || !_wcsicmp(a, L"-y")) assume_yes = 1;
         else if (!_wcsicmp(a, L"/deep") || !_wcsicmp(a, L"-d")) deep = 1;
         else if (!_wcsicmp(a, L"/elevate")) want_elevate = 1;
@@ -1158,7 +1095,7 @@ int wmain(int argc, wchar_t **argv)
             if (g_is_console) SetConsoleOutputCP(CP_UTF8);
             print_help();
             return 0;
-        }
+        } else { fwprintf(stderr,L"Invalid option. Use /?\n"); return 64; }
     }
 
     g_out = GetStdHandle(STD_OUTPUT_HANDLE);
@@ -1179,7 +1116,7 @@ int wmain(int argc, wchar_t **argv)
     elevated = is_elevated();
 
     if (want_elevate && !elevated && !elevated_marker) {
-        relaunch_elevated(deep);
+        relaunch_elevated(deep,temp_days,preview);
         return 0;
     }
 
@@ -1187,9 +1124,9 @@ int wmain(int argc, wchar_t **argv)
     GetDiskFreeSpaceExW(L"C:\\", &free0, &total0, NULL);
 
     wline(L"");
-    wline(L"  C 盘可再生缓存清理器  v2.2.1    %ls模式%ls", mode, elevated ? L"（管理员）" : L"");
+    wline(L"  C 盘可再生缓存清理器  v3.0.0    %ls模式%ls", mode, elevated ? L"（管理员）" : L"");
     wline(L"  ----------------------------------------------------------------");
-    wline(L"  清理前 C 盘可用: %.2f GB / %.2f GB", gb(free0.QuadPart), gb(total0.QuadPart));
+    wline(L"  清理前 C 盘可用: %.2f GiB / %.2f GiB", gb(free0.QuadPart), gb(total0.QuadPart));
     wline(L"");
 
     /* 建立本次要跑的规则列表 */
@@ -1198,16 +1135,16 @@ int wmain(int argc, wchar_t **argv)
         if (r->disabled) continue;
         if (r->deep && !deep) continue;
         sorted[sorted_n++] = r;            /* 先借用，测量后再排序 */
-        active_n++;
+
         if (sorted_n >= 256) break;
     }
 
-    /* 测量 */
-    for (int i = 0; i < active_n; i++) {
-        if (g_is_console) wfmt(L"\r  正在测量 %2d/%d ...            ", i + 1, active_n);
-        rule_measure(sorted[i]);
-    }
-    if (g_is_console && active_n > 0) wout(L"\r                                                        \r");
+    SetConsoleCtrlHandler(cancel_cli,TRUE);
+    wline(L"  临时文件保护 %d 天 · 仅 C 盘 · %ls",temp_days,deep?L"含深档":L"默认范围");
+    if(!scan_all(deep,0)){wline(L"  扫描取消或清单不完整，未执行清理。");return 2;}
+    int blocked=0,excluded=0;
+    for(int i=0;i<g_rule_count;i++){blocked+=g_rules[i].blocked;excluded+=g_rules[i].unsafe;}
+    wline(L"  未能读取 %d 处，排除链接或不合规路径 %d 处",blocked,excluded);
 
     /* 按体积降序（简单插入排序，规则数量级很小） */
     for (int i = 1; i < sorted_n; i++) {
@@ -1237,7 +1174,7 @@ int wmain(int argc, wchar_t **argv)
             wfmt(L"  %3d  ", ++shown);
             wpad(r->label, 34);
             if (r->present)
-                wfmt(L"  %8.2f GB  %8llu  %ls\n", gb(r->bytes), r->files, note);
+                wfmt(L"  %8.2f GiB  %8llu  %ls\n", gb(r->bytes), r->files, note);
             else
                 wfmt(L"  %11ls  %8ls  %ls\n", L"—", L"—", note);
 
@@ -1250,23 +1187,9 @@ int wmain(int argc, wchar_t **argv)
     }
 
     wline(L"");
-    wline(L"  可清理合计: %.2f GB / %llu 个文件", gb(total_bytes), total_files);
+    wline(L"  可清理合计: %.2f GiB / %llu 个文件", gb(total_bytes), total_files);
 
-    /* 非深档模式：顺带量一下深档规模（只显示，不进本次清理） */
-    if (!deep) {
-        unsigned long long deep_bytes = 0, deep_files = 0;
-        for (int i = 0; i < g_rule_count; i++) {
-            Rule *r = &g_rules[i];
-            if (r->disabled || !r->deep) continue;
-            rule_measure(r);
-            if (r->present) { deep_bytes += r->bytes; deep_files += r->files; }
-        }
-        if (deep_bytes > 0)
-            wline(L"  深档另有可清理: %.2f GB / %llu 个文件（加 /deep 查看并清理）",
-                  gb(deep_bytes), deep_files);
-    }
-    wline(L"");
-
+    if (!deep) wline(L"  使用 /preview /deep 单独预览含深档的范围。");
     if (preview) {
         wline(L"  预览模式：未删除任何文件。");
         wline(L"");
@@ -1287,7 +1210,7 @@ int wmain(int argc, wchar_t **argv)
                 int c = _getch();
                 wout(L"\n\n");
                 if (c == L'e' || c == L'E') {
-                    relaunch_elevated(deep);
+                    relaunch_elevated(deep,temp_days,preview);
                     return 0;
                 }
                 proceed = (c == L'y' || c == L'Y');
@@ -1295,7 +1218,7 @@ int wmain(int argc, wchar_t **argv)
                 char line[64] = { 0 };
                 wout(L"\n\n");
                 if (fgets(line, sizeof(line), stdin)) {
-                    if (line[0] == 'e' || line[0] == 'E') { relaunch_elevated(deep); return 0; }
+                    if (line[0] == 'e' || line[0] == 'E') { relaunch_elevated(deep,temp_days,preview); return 0; }
                     proceed = (line[0] == 'y' || line[0] == 'Y');
                 }
             }
@@ -1322,11 +1245,12 @@ int wmain(int argc, wchar_t **argv)
         unsigned long long freed = 0, deleted = 0, skipped = 0;
         for (int i = 0; i < sorted_n; i++) {
             Rule *r = sorted[i];
+            if(stopped)break;
             if (!r->present) continue;
             rule_clean(r);
             wfmt(L"  ");
             wpad(r->label, 34);
-            wfmt(L"  释放 %7.2f GB  (删除 %llu, 跳过 %llu)\n",
+            wfmt(L"  逻辑大小 %7.2f GiB  (删除 %llu, 跳过 %llu)\n",
                  gb(r->freed), r->deleted, r->skipped);
             freed += r->freed;
             deleted += r->deleted;
@@ -1337,9 +1261,9 @@ int wmain(int argc, wchar_t **argv)
 
         wline(L"");
         wline(L"  ----------------------------------------------------------------");
-        wline(L"  本次释放: %.2f GB（删除 %llu 个文件，跳过 %llu 个被占用/无权限的）",
+        wline(L"  已删除文件逻辑大小: %.2f GiB（删除 %llu 个文件，跳过 %llu 个变更、受保护或不可删除的）",
               gb(freed), deleted, skipped);
-        wline(L"  清理后 C 盘可用: %.2f GB（清理前 %.2f GB，增加 %.2f GB）",
+        wline(L"  清理后 C 盘可用: %.2f GiB（清理前 %.2f GiB，增加 %.2f GiB）",
               gb(free1.QuadPart), gb(free0.QuadPart),
               gb(free1.QuadPart > free0.QuadPart ? free1.QuadPart - free0.QuadPart : 0));
         wline(L"");
@@ -1358,13 +1282,13 @@ int wmain(int argc, wchar_t **argv)
                 if (fp) {
                     SYSTEMTIME st;
                     GetLocalTime(&st);
-                    fwprintf(fp, L"[%04d-%02d-%02d %02d:%02d:%02d] 模式=%ls 释放=%.2f GB 删除=%llu 跳过=%llu C盘可用=%.2f GB（前 %.2f GB）\n",
+                    fwprintf(fp, L"[%04d-%02d-%02d %02d:%02d:%02d] 模式=%ls 释放=%.2f GiB 删除=%llu 跳过=%llu C盘可用=%.2f GiB（前 %.2f GiB）\n",
                              st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond,
                              mode, gb(freed), deleted, skipped,
                              gb(free1.QuadPart), gb(free0.QuadPart));
                     for (int i = 0; i < sorted_n; i++) {
                         if (!sorted[i]->present || sorted[i]->deleted == 0) continue;
-                        fwprintf(fp, L"    %-34ls %7.2f GB / %llu 个\n",
+                        fwprintf(fp, L"    %-34ls %7.2f GiB / %llu 个\n",
                                  sorted[i]->label, gb(sorted[i]->freed), sorted[i]->deleted);
                     }
                     fclose(fp);
@@ -1373,6 +1297,7 @@ int wmain(int argc, wchar_t **argv)
         }
     }
 
+    if(stopped){wline(L"  已停止；此前已删除的文件无法恢复。");return 2;}
     if (run_dism) {
         wline(L"");
         wline(L"  正在运行 DISM 组件清理（几分钟，别关窗口）...");

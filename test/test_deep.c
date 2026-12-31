@@ -7,6 +7,7 @@
  * 编译与运行：在仓库根执行 build.ps1（会编译两个程序并运行本测试）。
  * 期望输出：PASS，退出码 0。
  */
+#define CCLEAN_LEGACY_TEST
 #include "../src/cclean.c"
 
 /* 测试根放测试 exe 同目录，不绑定固定盘符或仓库路径 */
@@ -57,10 +58,10 @@ int main(void)
         slash = wcsrchr(tmpdir, L'\\');
         if (!slash) { wprintf(L"FAILED: test exe path\n"); return 2; }
         slash[1] = L'\0';
-        _snwprintf(TESTROOT, 4199, L"%lsselftest_root", tmpdir);
+        _snwprintf(TESTROOT, 4199, L"%lsselftest_root_%lu_%llu", tmpdir,GetCurrentProcessId(),GetTickCount64());
         TESTROOT[4199] = L'\0';
     }
-    rm_root();
+    if(!CreateDirectoryW(TESTROOT,NULL))return 2;
 
     /* ---------- 1. 深目录 + 长路径 ---------- */
     {
